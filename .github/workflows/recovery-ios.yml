@@ -1,0 +1,45 @@
+name: Recover existing iOpenJARVIS IPA
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/recover-ipa.yml
+permissions:
+  actions: read
+  contents: read
+jobs:
+  recover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download and verify the previously built app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=iOpenJARVIS-unsigned&per_page=100" --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | last | .workflow_run.id // empty')
+          test -n "$run_id" || { echo 'No unexpired iOpenJARVIS-unsigned artifact found'; exit 1; }
+          echo "Recovering artifact from run $run_id"
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name iOpenJARVIS-unsigned --dir recovered
+          test -f recovered/iOpenJARVIS.ipa
+          python3 -m zipfile -t recovered/iOpenJARVIS.ipa
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, plistlib, zipfile
+          p = Path('recovered/iOpenJARVIS.ipa')
+          app = 'Payload/iOpenJARVIS.app/'
+          with zipfile.ZipFile(p) as z:
+              info = plistlib.loads(z.read(app + 'Info.plist'))
+              for member in [app + info['CFBundleExecutable'], app + 'Frameworks/llama.framework/llama']:
+                  assert z.getinfo(member).file_size > 0, member
+          print('Verified IPA bytes:', p.stat().st_size)
+          print('SHA-256:', hashlib.file_digest(p.open('rb'), 'sha256').hexdigest())
+          PY
+      - name: Deliver the IPA directly without an outer ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          path: recovered/iOpenJARVIS.ipa
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
