@@ -1,0 +1,468 @@
+workflows:
+  ios-device:
+    name: iOpenJARVIS - iPhone IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 35
+    environment:
+      xcode: latest
+    scripts:
+      - name: Generate existing iOpenJARVIS sources
+        script: |
+          set -eu
+          mkdir -p App
+          cat > App/Engine.swift <<'END_SOURCE'
+          import Foundation
+          import CryptoKit
+          import llama
+          
+          struct Turn: Identifiable, Codable, Sendable {
+              var id = UUID()
+              var human: Bool
+              var text: String
+          }
+          struct Failure: LocalizedError {
+              let message: String
+              init(_ message: String) { self.message = message }
+              var errorDescription: String? { message }
+          }
+          
+          enum Weights {
+              static let file = URL.applicationSupportDirectory.appending(path: "qwen.gguf")
+              static let url = URL(string: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf")!
+              static let digest = "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"
+              static func install() async throws {
+                  let (temp, response) = try await URLSession.shared.download(from: url)
+                  defer { try? FileManager.default.removeItem(at: temp) }
+                  guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                      throw Failure("Download failed. Check Wi-Fi and try again.")
+                  }
+                  let input = try FileHandle(forReadingFrom: temp)
+                  defer { try? input.close() }
+                  var hash = SHA256()
+                  while let data = try input.read(upToCount: 1048576), !data.isEmpty {
+                      try Task.checkCancellation()
+                      hash.update(data: data)
+                  }
+                  guard hash.finalize().map({String(format: "%02x", $0)}).joined() == digest else {
+                      throw Failure("Model checksum failed. Download discarded.")
+                  }
+                  try Task.checkCancellation()
+                  try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                  try FileManager.default.moveItem(at: temp, to: file)
+                  var values = URLResourceValues()
+                  values.isExcludedFromBackup = true
+                  var location = file
+                  try? location.setResourceValues(values)
+              }
+          }
+          
+          actor Engine {
+              private var model: OpaquePointer?
+              private static let setup: Void = llama_backend_init()
+              func unload() {
+                  if let model { llama_model_free(model) }
+                  model = nil
+              }
+              func reply(_ history: [Turn], emit: @Sendable (String) async -> Void) async throws -> String {
+                  _ = Self.setup
+                  let start = ProcessInfo.processInfo.systemUptime
+                  if model == nil {
+                      var options = llama_model_default_params()
+                      options.n_gpu_layers = 99
+                      model = Weights.file.path.withCString { llama_model_load_from_file($0, options) }
+                  }
+                  guard let model, let vocab = llama_model_get_vocab(model) else {
+                      unload()
+                      throw Failure("Model couldn't load. Remove it in Settings and retry.")
+                  }
+                  var params = llama_context_default_params()
+                  params.n_ctx = 2048
+                  params.n_batch = 256
+                  params.n_ubatch = 256
+                  params.n_threads = 3
+                  params.n_threads_batch = 3
+                  guard let ctx = llama_init_from_model(model, params) else {
+                      throw Failure("Couldn't allocate context. Close other apps and retry.")
+                  }
+                  defer { llama_free(ctx) }
+                  var recent = Array(history.suffix(9))
+                  var tokens = [llama_token](repeating: 0, count: 1728)
+                  var n: Int32 = 0
+                  while !recent.isEmpty {
+                      var prompt = "<|im_start|>system\nYou are iOpenJARVIS, a concise offline assistant. Answer in the user's language. You cannot access apps or the internet. Be age-appropriate and helpful. Do not provide instructions for dangerous or illegal activities, self-harm, or accessing age-restricted content; offer safe alternatives.<|im_end|>\n"
+                      for turn in recent {
+                          let role = turn.human ? "user" : "assistant"
+                          prompt += "<|im_start|>" + role + "\n" + turn.text.replacingOccurrences(of: "<|", with: "< |") + "<|im_end|>\n"
+                      }
+                      prompt += "<|im_start|>assistant\n"
+                      n = prompt.withCString { llama_tokenize(vocab, $0, Int32(prompt.utf8.count), &tokens, 1728, false, true) }
+                      if n > 0 { break }
+                      recent.removeFirst(min(2, recent.count))
+                  }
+                  guard n > 0 else { throw Failure("Message too long. Try a shorter question.") }
+                  var index = 0
+                  while index < Int(n) {
+                      try Task.checkCancellation()
+                      let count = min(256, Int(n) - index)
+                      let code = tokens.withUnsafeMutableBufferPointer { buf in
+                          llama_decode(ctx, llama_batch_get_one(buf.baseAddress!.advanced(by: index), Int32(count)))
+                      }
+                      guard code == 0 else { throw Failure("Prompt processing failed.") }
+                      index += count
+                  }
+                  guard let sampler = llama_sampler_init_greedy() else { throw Failure("Sampler unavailable.") }
+                  defer { llama_sampler_free(sampler) }
+                  var bytes = [UInt8]()
+                  var piece = [CChar](repeating: 0, count: 1024)
+                  var first = 0.0
+                  var count = 0
+                  for i in 0..<320 {
+                      try Task.checkCancellation()
+                      var token = llama_sampler_sample(sampler, ctx, -1)
+                      if llama_vocab_is_eog(vocab, token) { break }
+                      if i == 0 { first = ProcessInfo.processInfo.systemUptime }
+                      let size = llama_token_to_piece(vocab, token, &piece, 1024, 0, false)
+                      guard size >= 0 else { throw Failure("Unexpected token length.") }
+                      bytes.append(contentsOf: piece.prefix(Int(size)).map { UInt8(bitPattern: $0) })
+                      count += 1
+                      if let answer = String(bytes: bytes, encoding: .utf8) { await emit(answer) }
+                      if i == 319 { break }
+                      let code = withUnsafeMutablePointer(to: &token) { llama_decode(ctx, llama_batch_get_one($0, 1)) }
+                      guard code == 0 else { throw Failure("Generation stopped. Try a shorter prompt.") }
+                  }
+                  guard !bytes.isEmpty else { throw Failure("Empty response. Try rephrasing.") }
+                  await emit(String(decoding: bytes, as: UTF8.self))
+                  let elapsed = max(0.001, ProcessInfo.processInfo.systemUptime - first)
+                  return String(format: "%.1fs to first token  ·  %.1f tok/s", first-start, Double(count-1)/elapsed) + (count == 320 ? "  ·  Limit reached" : "")
+              }
+          }
+          END_SOURCE
+          cat > App/Jarvis.swift <<'END_SOURCE'
+          import SwiftUI
+          import AVFoundation
+          
+          @main
+          struct Jarvis: App {
+              var body: some Scene { WindowGroup { Chat().preferredColorScheme(.dark) } }
+          }
+          private let red = Color(red: 1, green: 0.22, blue: 0.34)
+          private let ink = Color(red: 0.044, green: 0.047, blue: 0.068)
+          
+          struct CoreMark: View {
+              var body: some View {
+                  ZStack {
+                      Circle().fill(red.opacity(0.14)).blur(radius: 21)
+                      ForEach(0..<3, id: \.self) { i in
+                          Circle().trim(from: 0.04, to: 0.29)
+                              .stroke(red, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                              .rotationEffect(.degrees(Double(i)*120))
+                      }
+                      Circle().stroke(red.opacity(0.4), style: StrokeStyle(lineWidth: 5, dash: [1, 5])).padding(10)
+                      Image(systemName: "waveform").font(.system(size: 33, weight: .medium))
+                  }.frame(width: 94, height: 94).accessibilityHidden(true)
+              }
+          }
+          
+          @MainActor @Observable final class Session {
+              static let log = URL.applicationSupportDirectory.appending(path: "conversation.json")
+              var installed = FileManager.default.fileExists(atPath: Weights.file.path)
+              var turns = [Turn]()
+              var draft = ""
+              var status = ""
+              var stats = ""
+              var error: String?
+              var job: Task<Void, Never>?
+              let engine = Engine()
+              let speaker = AVSpeechSynthesizer()
+              init() {
+                  if let data = try? Data(contentsOf: Self.log) {
+                      turns = (try? JSONDecoder().decode([Turn].self, from: data)) ?? []
+                  }
+              }
+              func save() {
+                  do {
+                      try FileManager.default.createDirectory(at: Self.log.deletingLastPathComponent(), withIntermediateDirectories: true)
+                      try JSONEncoder().encode(turns).write(to: Self.log, options: [.atomic, .completeFileProtection])
+                      var url = Self.log
+                      var fields = URLResourceValues()
+                      fields.isExcludedFromBackup = true
+                      try url.setResourceValues(fields)
+                  } catch { self.error = error.localizedDescription }
+              }
+              func clear() {
+                  speaker.stopSpeaking(at: .immediate)
+                  turns = []
+                  stats = ""
+                  save()
+              }
+              func install() {
+                  guard job == nil else { return }
+                  status = "Downloading and verifying…"
+                  job = Task {
+                      defer { status = ""; job = nil }
+                      do { try await Weights.install(); installed = true }
+                      catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+                  }
+              }
+              func remove() {
+                  guard job == nil else { return }
+                  status = "Removing model…"
+                  job = Task {
+                      defer { status = ""; job = nil }
+                      await engine.unload()
+                      do { try FileManager.default.removeItem(at: Weights.file); installed = false }
+                      catch { self.error = error.localizedDescription }
+                  }
+              }
+              func send() {
+                  let question = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                  guard installed, job == nil, !question.isEmpty else { return }
+                  guard question.utf8.count <= 8000 else { error = "Shorten this message first."; return }
+                  draft = ""
+                  speaker.stopSpeaking(at: .immediate)
+                  stats = ""
+                  turns.append(Turn(human: true, text: question))
+                  let history = turns
+                  let answer = Turn(human: false, text: "")
+                  turns.append(answer)
+                  status = "Thinking…"
+                  job = Task {
+                      defer {
+                          if turns.last?.text.isEmpty == true {
+                              turns.removeLast(2)
+                              draft = question
+                          }
+                          save()
+                          status = ""
+                          job = nil
+                      }
+                      do {
+                          stats = try await engine.reply(history) { output in
+                              await self.update(output, id: answer.id)
+                          }
+                      } catch is CancellationError { stats = "Stopped" }
+                      catch { self.error = error.localizedDescription }
+                  }
+              }
+              func update(_ output: String, id: UUID) {
+                  guard turns.last?.id == id else { return }
+                  status = "Generating…"
+                  turns[turns.count-1].text = output
+              }
+          }
+          
+          struct Chat: View {
+              @State private var session = Session()
+              @State private var settings = false
+              @State private var clearing = false
+              @Environment(\.scenePhase) private var phase
+              var body: some View {
+                  NavigationStack {
+                      VStack(spacing: 0) {
+                          if !session.installed { welcome }
+                          else { transcript; composer }
+                      }
+                      .frame(maxWidth: .infinity, maxHeight: .infinity)
+                      .background(ink.ignoresSafeArea())
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar {
+                          ToolbarItem(placement: .principal) { Text("iOpenJARVIS").bold() }
+                          ToolbarItem(placement: .topBarLeading) {
+                              Button("Settings", systemImage: "slider.horizontal.3") { settings = true }
+                          }
+                          ToolbarItem(placement: .topBarTrailing) {
+                              Button("Clear chat", systemImage: "square.and.pencil") { clearing = true }
+                                  .disabled(session.job != nil || session.turns.isEmpty)
+                          }
+                      }
+                      .confirmationDialog("Delete the saved conversation?", isPresented: $clearing, titleVisibility: .visible) {
+                          Button("Delete conversation", role: .destructive) { session.clear() }
+                      }
+                      .sheet(isPresented: $settings) { preferences }
+                      .alert("iOpenJARVIS", isPresented: Binding(get: { session.error != nil }, set: { if !$0 { session.error = nil } })) {
+                          Button("OK") { session.error = nil }
+                      } message: { Text(session.error ?? "") }
+                  }.tint(red)
+                  .onChange(of: phase) { _, newPhase in
+                      if newPhase == .background && session.installed { session.job?.cancel() }
+                  }
+              }
+              private var welcome: some View {
+                  VStack(spacing: 18) {
+                      CoreMark().padding(.bottom, 14)
+                      Text("Run AI on your iPhone").font(.title2.bold())
+                      Text("Download Qwen2.5 0.5B once. After that, chat works in airplane mode.").foregroundStyle(.secondary)
+                      if session.job == nil {
+                          Button("Download model · 491 MB") { session.install() }
+                              .buttonStyle(.borderedProminent).controlSize(.large)
+                      } else {
+                          ProgressView(session.status)
+                          Button("Cancel") { session.job?.cancel() }
+                      }
+                  }.padding(28).multilineTextAlignment(.center)
+              }
+              private var preferences: some View {
+                  NavigationStack {
+                      List {
+                          Section("Inference") {
+                              Text("Qwen2.5 0.5B Instruct · Q4_K_M")
+                              Text("2,048 token context · 320 token reply limit").font(.footnote)
+                              if session.installed {
+                                  Button("Remove model", role: .destructive) {
+                                      settings = false
+                                      session.remove()
+                                  }.disabled(session.job != nil)
+                              }
+                          }
+                          Section("Privacy") {
+                              Text("One conversation is saved locally. Only recent messages fit the model context. Use the new chat button to erase it. Removing the model keeps your chat.")
+                          }
+                          Section("About") {
+                              Text("iOpenJARVIS 0.1 · Independent Swift app inspired by OpenJarvis")
+                              Link("Qwen model · Apache 2.0", destination: URL(string:"https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF")!)
+                              Link("llama.cpp · MIT", destination: URL(string:"https://github.com/ggml-org/llama.cpp")!)
+                          }
+                      }.navigationTitle("Settings").toolbar { Button("Done") { settings = false } }
+                  }.presentationDetents([.medium, .large])
+              }
+              private var transcript: some View {
+                  ScrollViewReader { proxy in
+                      ScrollView {
+                          LazyVStack(spacing: 20) {
+                              if session.turns.isEmpty {
+                                  CoreMark().padding(.top, 64)
+                                  Text("What’s on your mind?").font(.title2.bold())
+                                  ForEach(["Explain a chess fork", "Give me a Python challenge"], id: \.self) { example in
+                                      Button(example) { session.draft = example; session.send() }.buttonStyle(.bordered)
+                                  }
+                              }
+                              ForEach(session.turns) { turn in
+                                  if turn.human {
+                                      Text(verbatim: turn.text).textSelection(.enabled).padding(14)
+                                          .background(red.opacity(0.18), in: RoundedRectangle(cornerRadius: 20))
+                                          .padding(.leading, 32).frame(maxWidth: .infinity, alignment: .trailing)
+                                  } else {
+                                      VStack(alignment: .leading, spacing: 8) {
+                                          Label("JARVIS", systemImage: "waveform").font(.caption.bold()).foregroundStyle(red)
+                                          Text(verbatim: turn.text.isEmpty ? session.status : turn.text)
+                                              .textSelection(.enabled).lineSpacing(4)
+                                          if !turn.text.isEmpty && session.job == nil {
+                                              Button("Read aloud", systemImage: "speaker.wave.2") {
+                                                  if session.speaker.isSpeaking { session.speaker.stopSpeaking(at: .immediate) }
+                                                  else { session.speaker.speak(AVSpeechUtterance(string: turn.text)) }
+                                              }.labelStyle(.iconOnly).foregroundStyle(.secondary)
+                                          }
+                                      }.frame(maxWidth: .infinity, alignment: .leading)
+                                  }
+                              }
+                              Text(session.stats).font(.caption.monospacedDigit()).foregroundStyle(.secondary).id("end")
+                          }.padding(18)
+                      }.scrollDismissesKeyboard(.interactively)
+                      .onChange(of: session.turns.last?.text, initial: true) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+                  }
+              }
+              private var composer: some View {
+                  @Bindable var chat = session
+                  return HStack(alignment: .bottom) {
+                      TextField("Message JARVIS", text: $chat.draft, axis: .vertical)
+                          .lineLimit(1...5).padding(10).disabled(session.job != nil)
+                      if session.job != nil {
+                          Button("Stop", systemImage: "stop.circle.fill") { session.job?.cancel() }
+                      } else {
+                          Button("Send", systemImage: "arrow.up.circle.fill") { session.send() }
+                              .disabled(session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                      }
+                  }.labelStyle(.iconOnly).imageScale(.large).buttonStyle(.bordered)
+                      .padding(6).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 24)).padding(14)
+              }
+          }
+          END_SOURCE
+          cat > project.yml <<'END_SOURCE'
+          name: iOpenJARVIS
+          options:
+            deploymentTarget:
+              iOS: "17.0"
+          targets:
+            iOpenJARVIS:
+              type: application
+              platform: iOS
+              sources: [App]
+              dependencies:
+                - framework: llama.xcframework
+                  embed: true
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.iopenjarvis.local
+                  PRODUCT_NAME: iOpenJARVIS
+                  SWIFT_VERSION: "5.0"
+                  TARGETED_DEVICE_FAMILY: "1"
+                  GENERATE_INFOPLIST_FILE: YES
+                  INFOPLIST_KEY_UILaunchScreen_Generation: YES
+                  INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+                  INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+                  MARKETING_VERSION: "0.1.0"
+                  CURRENT_PROJECT_VERSION: 1
+                  OTHER_LDFLAGS: "$(inherited) -lc++ -framework Accelerate -framework Metal -framework MetalKit"
+          schemes:
+            iOpenJARVIS:
+              build:
+                targets:
+                  iOpenJARVIS: all
+          END_SOURCE
+          cat > build.sh <<'END_SOURCE'
+          #!/bin/bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          command -v xcodegen >/dev/null || brew install xcodegen
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          base=https://github.com/ggml-org/llama.cpp/releases/download/b5046
+          curl -fLsS --retry 3 "$base/llama-b5046-xcframework.zip" -o "$work/runtime.zip"
+          echo "c19be78b5f00d8d29a25da41042cb7afa094cbf6280a225abe614b03b20029ab  $work/runtime.zip" | shasum -a 256 -c -
+          ditto -x -k "$work/runtime.zip" "$work/extracted"
+          framework=$(find "$work/extracted" -type d -name llama.xcframework -print -quit)
+          test -n "$framework"
+          ditto "$framework" llama.xcframework
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/ggml-org/llama.cpp/b5046/LICENSE -o App/llama-license.txt
+          cp LICENSE App/Apache-2.0.txt
+          xcodegen generate
+          xcodebuild -project iOpenJARVIS.xcodeproj -scheme iOpenJARVIS -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath "$work/build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          mkdir "$work/Payload"
+          app="$work/Payload/iOpenJARVIS.app"
+          ditto "$work/build/Build/Products/Release-iphoneos/iOpenJARVIS.app" "$app"
+          plutil -lint "$app/Info.plist"
+          xcrun lipo -verify_arch arm64 "$app/iOpenJARVIS"
+          if otool -L "$app/iOpenJARVIS" | grep 'llama.framework'; then
+            test -f "$app/Frameworks/llama.framework/llama"
+          fi
+          (cd "$work" && ditto -c -k --keepParent Payload iOpenJARVIS.ipa)
+          unzip -tq "$work/iOpenJARVIS.ipa"
+          cp "$work/iOpenJARVIS.ipa" .
+          END_SOURCE
+      - name: Build unsigned iPhone app
+        script: |
+          set -euo pipefail
+          bash build.sh
+      - name: Verify the IPA
+        script: |
+          set -euo pipefail
+          test -s iOpenJARVIS.ipa
+          unzip -tq iOpenJARVIS.ipa
+          python3 - <<'PY'
+          import hashlib, plistlib, zipfile
+          from pathlib import Path
+          p = Path("iOpenJARVIS.ipa")
+          app = "Payload/iOpenJARVIS.app/"
+          with zipfile.ZipFile(p) as z:
+              info = plistlib.loads(z.read(app + "Info.plist"))
+              exe = z.getinfo(app + info["CFBundleExecutable"])
+              assert exe.file_size > 0, "Missing app executable"
+              arch = z.read(app + info["CFBundleExecutable"])[:4]
+              assert arch in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"), "Unexpected Mach-O header"
+          print(f"Verified: {p.name} ({p.stat().st_size:,} bytes)")
+          print("SHA-256:", hashlib.sha256(p.read_bytes()).hexdigest())
+          PY
+    artifacts:
+      - iOpenJARVIS.ipa
